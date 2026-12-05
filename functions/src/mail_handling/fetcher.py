@@ -124,8 +124,16 @@ class EmailFetcher:
         self._mail = None
         return self.connect()
 
-    def fetch_new_emails(self):
+    def fetch_new_emails(self, is_processed=None):
         """Fetch UNSEEN + recent emails from all configured folders.
+
+        Args:
+            is_processed: Optional callable taking a Message-ID and returning
+                True when that email was already processed. When given, each
+                message's Message-ID header is read first (a small PEEK that
+                leaves flags unchanged) and already-processed emails are not
+                downloaded. The lookback window re-lists a week of mail every
+                run, so this avoids re-downloading every full message hourly.
 
         Returns a list of dicts, each with: message_id, subject, sender,
         date, content (text), html, raw_content. The caller is responsible
@@ -139,6 +147,7 @@ class EmailFetcher:
                 datetime.now() - timedelta(days=max(self.lookback_days, 1))
             ).strftime("%d-%b-%Y")
 
+            skipped = 0
             for folder in self.folders:
                 mail.select(folder)
 
@@ -173,6 +182,10 @@ class EmailFetcher:
                         ):
                             mail = self.check_connection(mail)
 
+                        if is_processed and self._already_processed(mail, e_id, is_processed):
+                            skipped += 1
+                            continue
+
                         status, msg_data = mail.fetch(e_id, '(RFC822)')
                         if status != 'OK':
                             logger.warning("Failed to fetch email %s: %s", e_id, msg_data)
@@ -206,8 +219,9 @@ class EmailFetcher:
 
             self._close_connection(mail)
             logger.info(
-                "Successfully fetched %d new emails for processing",
-                len(all_emails),
+                "Successfully fetched %d new emails for processing "
+                "(%d already processed, not downloaded)",
+                len(all_emails), skipped,
             )
             return all_emails
 
@@ -219,6 +233,28 @@ class EmailFetcher:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _already_processed(self, mail, e_id, is_processed):
+        """Return True when the message's Message-ID is already processed.
+
+        Fetches only the Message-ID header with BODY.PEEK, which does not set
+        the \\Seen flag. Any failure returns False so the full message is
+        fetched as before.
+        """
+        try:
+            status, msg_data = mail.fetch(
+                e_id, '(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])'
+            )
+            if status != 'OK':
+                return False
+            header_bytes = _extract_rfc822_bytes(msg_data)
+            if not header_bytes:
+                return False
+            message_id = email_lib.message_from_bytes(header_bytes).get('Message-ID', '')
+            return bool(message_id) and is_processed(message_id)
+        except Exception:
+            logger.warning("Message-ID pre-check failed for email %s", e_id, exc_info=True)
+            return False
 
     def _close_connection(self, mail):
         """Safely close and logout from the IMAP connection."""

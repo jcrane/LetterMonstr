@@ -353,7 +353,7 @@ If in doubt about whether content is unique or redundant, include the key findin
             content = item.get('content', '')
             if not content or not isinstance(content, str):
                 continue
-            item_total_length = len(content)
+            item_total_length = len(self._summary_body(item))
             for article in item.get('articles', []) or []:
                 if isinstance(article, dict) and isinstance(article.get('content', ''), str):
                     item_total_length += len(article['content'])
@@ -385,7 +385,9 @@ If in doubt about whether content is unique or redundant, include the key findin
                 continue
 
             source = item.get('source', 'Unknown Source')
-            body = self._scale_text(content, scale_factor, floor=2000)
+            body_text = self._summary_body(item)
+            body_excludes_articles = body_text is not content
+            body = self._scale_text(body_text, scale_factor, floor=2000)
             formatted_item = f"==== {source} ====\n\n{body}\n\n"
 
             item_marker_ids = []
@@ -393,7 +395,14 @@ If in doubt about whether content is unique or redundant, include the key findin
                 if not isinstance(article, dict):
                     continue
                 article_content = article.get('content', '')
-                if not article_content or len(article_content) <= min_content_length:
+                if not isinstance(article_content, str) or not article_content:
+                    continue
+                if len(article_content) <= min_content_length:
+                    # Too short for its own labelled block. When the body
+                    # excludes article text, keep the snippet as plain text so
+                    # Claude still sees everything it saw before.
+                    if body_excludes_articles:
+                        formatted_item += f"{article_content}\n\n"
                     continue
 
                 article_title = article.get('title', 'Article')
@@ -415,6 +424,22 @@ If in doubt about whether content is unique or redundant, include the key findin
             formatted_content.append(formatted_item)
 
         return "\n".join(formatted_content), registry
+
+    @staticmethod
+    def _summary_body(item):
+        """Return the newsletter text to send for *item*, without article text.
+
+        ContentProcessor appends every crawled article to `content` (for dedup
+        and batch sizing) and keeps the newsletter body on its own in
+        `summary_body`. Articles are sent as separate labelled blocks, so the
+        body is used here to avoid sending each article's text twice. Items
+        that did not pass through the processor fall back to `content`.
+        """
+        content = item.get('content', '')
+        body = item.get('summary_body')
+        if isinstance(body, str) and isinstance(content, str) and body != content:
+            return body
+        return content
 
     def _build_source_registry(self, sorted_content, is_root_domain):
         """Assign citation markers to crawl-validated article URLs.
@@ -590,8 +615,8 @@ If in doubt about whether content is unique or redundant, include the key findin
             user_chars = len(prompt.get('user', ''))
             logger.info(f"Prompt size: system={system_chars} chars, user={user_chars} chars")
 
-            # Thinking is always on for the 5.5 models; effort is the control
-            # (Opus 5.5 defaults to medium, Sonnet 5.5 to high, so pin it).
+            # Thinking is always on for Sonnet 5.5, Opus 5.5 and Fable 5.2;
+            # effort is the control (the defaults differ by model, so pin it).
             # The server-side fallback reruns a safety-classifier refusal on a
             # suitable model instead of returning an empty summary.
             with self.client.beta.messages.stream(

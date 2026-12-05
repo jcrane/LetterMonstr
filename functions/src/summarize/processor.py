@@ -272,6 +272,13 @@ class ContentProcessor:
                         except Exception as e:
                             logger.warning(f"Error extracting text from email HTML: {e}")
 
+            # The newsletter body before article text is appended. The
+            # generator sends each article to Claude as its own labelled
+            # block, so it uses this body to avoid sending article text twice.
+            # `content` (body + articles) stays the input for dedup hashing,
+            # fingerprints and batch sizing.
+            body = item['content']
+
             if 'articles' in item and isinstance(item['articles'], list):
                 combined_article_content = ""
                 for article in item['articles']:
@@ -299,6 +306,8 @@ class ContentProcessor:
                         item['content'] += "\n\n--- Crawled Content ---\n" + combined_crawled
                     else:
                         item['content'] = combined_crawled
+                    body = (body + "\n\n--- Crawled Content ---\n" + combined_crawled
+                            if body else combined_crawled)
                     logger.info(f"Added crawled content for {title}: {len(combined_crawled)} chars")
 
             if not item['content'] or len(item['content']) < 50:
@@ -307,9 +316,11 @@ class ContentProcessor:
                 raw_content = item.get('raw_content', '')
                 if raw_content and len(raw_content) > len(item['content']):
                     item['content'] = raw_content
+                    body = raw_content
                     logger.info(f"Using raw content for {title}: {len(raw_content)} chars")
 
             item['content'] = self._clean_text(item['content'])
+            item['summary_body'] = self._clean_text(body)
 
             logger.info(f"Processing item: {title} (content size: {len(item['content'])} chars)")
 

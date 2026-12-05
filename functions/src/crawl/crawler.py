@@ -60,11 +60,9 @@ class WebCrawler:
         elif isinstance(links, dict) and 'url' in links:
             links = [links]
 
-        links = self.get_content_urls(links)
-
-        if len(links) > self.max_links:
-            logger.info(f"Limiting crawl to {self.max_links} of {len(links)} links")
-            links = links[:self.max_links]
+        # Only the first max_links resolvable links are crawled, so stop
+        # resolving redirects (one HEAD request each) once there are enough.
+        links = self.get_content_urls(links, limit=self.max_links)
 
         crawled_content = []
 
@@ -241,18 +239,26 @@ class WebCrawler:
             logger.error(f"Error resolving URL {url}: {e}", exc_info=True)
             return url
 
-    def get_content_urls(self, links):
+    def get_content_urls(self, links, limit=None):
         """Resolve redirects for a list of links and return actual content URLs.
 
         Args:
             links: List of link dicts or URL strings.
+            limit: Optional maximum number of resolved URLs to return. Links
+                are resolved in order and resolution stops once the limit is
+                reached, so the result equals the first *limit* entries of an
+                unlimited call.
 
         Returns:
             list[dict]: Dicts with resolved 'url', 'title', and optional 'original_url'.
         """
         result = []
 
-        for link in links:
+        for index, link in enumerate(links):
+            if limit is not None and len(result) >= limit:
+                logger.info(f"Limiting crawl to the first {limit} resolvable links "
+                            f"({len(links) - index} links not resolved)")
+                break
             try:
                 if isinstance(link, dict) and 'url' in link:
                     url = link['url']
@@ -314,7 +320,6 @@ class WebCrawler:
                 'url': url,
                 'title': title,
                 'description': meta_desc,
-                'raw_html': str(soup),
                 'clean_text': clean_text,
             }
 
@@ -324,7 +329,6 @@ class WebCrawler:
                 'url': url,
                 'title': '',
                 'description': '',
-                'raw_html': html_content,
                 'clean_text': '',
             }
 
