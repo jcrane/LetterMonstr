@@ -60,11 +60,16 @@ INT_FIELDS = {"imap_port", "smtp_port", "max_tokens", "max_links_per_email",
 FLOAT_FIELDS = {"temperature"}
 COMMA_SPLIT_FIELDS = {"folders", "ad_keywords"}
 
-# Models the summarizer is built for. A stored setting naming an older Opus or
-# Sonnet (e.g. a settings/app_config doc saved before an upgrade) is mapped to
-# the current model of the same family so it never runs on a retired ID.
-SUPPORTED_MODELS = {"claude-opus-5-5", "claude-sonnet-5-5"}
-_MODEL_FAMILY_UPGRADES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}
+# Models the summarizer is built for. A stored setting naming an older Opus,
+# Sonnet or Fable (e.g. a settings/app_config doc saved before an upgrade) is
+# mapped to the current model of the same family so it never runs on a
+# retired ID.
+SUPPORTED_MODELS = {"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"}
+_MODEL_FAMILY_UPGRADES = {
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "fable": "claude-fable-5-2",
+}
 
 
 def _get_project_id() -> str:
@@ -163,7 +168,7 @@ def _load_firestore_settings() -> dict | None:
 
 
 def _upgrade_legacy_model(llm: dict) -> None:
-    """Rewrite an outdated Opus/Sonnet model ID to the current one in place."""
+    """Rewrite an outdated Opus/Sonnet/Fable model ID to the current one in place."""
     model = llm.get("model", "")
     if model in SUPPORTED_MODELS:
         return

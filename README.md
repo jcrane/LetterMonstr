@@ -217,7 +217,7 @@ The UI lets you configure:
 | **Manual Summary** | Send a summary on demand from collected content |
 | **Email / Inbox** | Fetch email, IMAP server/port, folders, lookback days, periodic fetch toggle |
 | **Summary / Delivery** | Recipient email, sender email, SMTP server/port, subject prefix, frequency, delivery time |
-| **LLM** | Model (Claude Opus 5.5, Claude Sonnet 5.5), max tokens, temperature |
+| **LLM** | Model (Claude Sonnet 5.5, Claude Opus 5.5, Claude Fable 5.2), max tokens, temperature |
 | **Content / Crawling** | Max links per email, max link depth, request timeout, user agent, ad keywords |
 | **Secrets** | Gmail App Password, Anthropic API Key (write-only) |
 
