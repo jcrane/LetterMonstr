@@ -83,6 +83,8 @@ class TestUpgradeLegacyModel:
         ("claude-sonnet-4-20250514", "claude-sonnet-5-5"),
         ("claude-opus-5-5", "claude-opus-5-5"),
         ("claude-sonnet-5-5", "claude-sonnet-5-5"),
+        ("claude-fable-5-1", "claude-fable-5-2"),
+        ("claude-fable-5-2", "claude-fable-5-2"),
         ("claude-haiku-4-5", "claude-haiku-4-5"),
     ])
     def test_maps_by_family(self, old, new):
