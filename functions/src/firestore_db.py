@@ -128,6 +128,39 @@ def store_link(content_doc_id: str, url: str, title: str | None = None) -> str:
         raise
 
 
+# Firestore allows at most 500 writes in one batch.
+_MAX_BATCH_WRITES = 500
+
+
+def store_links(content_doc_id: str, links: list[dict]) -> int:
+    """Store the links extracted from one email in batched writes.
+
+    Each link dict needs a 'url' (links without one are skipped) and may have
+    a 'title'. Returns the number of links stored.
+    """
+    rows = [link for link in links or [] if link.get("url")]
+    if not rows:
+        return 0
+    try:
+        db = get_db()
+        collection = db.collection(LINKS)
+        for start in range(0, len(rows), _MAX_BATCH_WRITES):
+            batch = db.batch()
+            for link in rows[start:start + _MAX_BATCH_WRITES]:
+                batch.set(collection.document(), {
+                    "content_doc_id": content_doc_id,
+                    "url": link["url"],
+                    "title": link.get("title", ""),
+                    "crawled": False,
+                    "date_found": firestore.SERVER_TIMESTAMP,
+                })
+            batch.commit()
+        return len(rows)
+    except Exception:
+        logger.exception("Error storing links for content: %s", content_doc_id)
+        raise
+
+
 def is_url_crawled(url: str) -> bool:
     """Check whether the given URL has already been crawled."""
     try:

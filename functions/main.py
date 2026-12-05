@@ -12,9 +12,11 @@ import hashlib
 import logging
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import firebase_admin
+from bs4 import BeautifulSoup
 from firebase_admin import auth as firebase_auth
 from firebase_functions import https_fn, options
 from google.cloud import secretmanager
@@ -36,6 +38,8 @@ FUNCTION_REGION = "us-central1"
 FUNCTION_MEMORY = options.MemoryOption.MB_512
 FUNCTION_TIMEOUT = 540
 FUNCTION_MAX_INSTANCES = 1
+# Upper bound on concurrent Claude calls when a summary spans several batches.
+MAX_PARALLEL_BATCHES = 4
 
 
 def _generate_content_hash(subject: str, content: str) -> str:
@@ -71,7 +75,9 @@ def fetch_and_process(req: https_fn.Request) -> https_fn.Response:
 
         # 1. Fetch emails from IMAP
         logger.info("Connecting to IMAP and fetching emails...")
-        raw_emails = fetcher.fetch_new_emails()
+        raw_emails = fetcher.fetch_new_emails(
+            is_processed=firestore_db.is_email_processed,
+        )
 
         if not raw_emails:
             logger.info("No new emails found")
@@ -82,107 +88,11 @@ def fetch_and_process(req: https_fn.Request) -> https_fn.Response:
         processed_count = 0
 
         for idx, email in enumerate(raw_emails):
+            subject = email.get("subject", "No Subject")
+            logger.info("Processing %d/%d: %s", idx + 1, len(raw_emails), subject)
             try:
-                message_id = email.get("message_id", "")
-                subject = email.get("subject", "No Subject")
-                logger.info("Processing %d/%d: %s", idx + 1, len(raw_emails), subject)
-
-                # Skip already-processed emails
-                if message_id and firestore_db.is_email_processed(message_id):
-                    logger.info("Already processed, skipping: %s", message_id)
-                    continue
-
-                # 2. Parse the email
-                parsed = parser.parse(email)
-                if not parsed:
-                    logger.warning("Parser returned nothing for: %s", subject)
-                    continue
-
-                content = parsed.get("content", "")
-                content_type = parsed.get("content_type", "text")
-                links = parsed.get("links", [])
-
-                if not content:
-                    logger.warning("No content after parsing: %s", subject)
-                    continue
-
-                # 3. Store the processed email record
-                firestore_db.store_processed_email(
-                    message_id=message_id,
-                    subject=subject,
-                    sender=email.get("sender", ""),
-                    date_received=email.get("date", datetime.now(timezone.utc)),
-                )
-
-                # 4. Store email content
-                content_str = content if isinstance(content, str) else json.dumps(content)
-                content_doc_id = firestore_db.store_email_content(
-                    email_message_id=message_id,
-                    content_type=content_type,
-                    content=content_str,
-                )
-
-                # 5. Store extracted links
-                for link in links:
-                    url = link.get("url", "")
-                    if url:
-                        firestore_db.store_link(
-                            content_doc_id=content_doc_id,
-                            url=url,
-                            title=link.get("title", ""),
-                        )
-
-                # 6. Crawl links
-                crawled_items = []
-                if links:
-                    crawled_items = crawler.crawl(links)
-                    logger.info("Crawled %d links for: %s", len(crawled_items), subject)
-
-                # 7. Build the processed content structure (matches old format)
-                clean_content = content_str
-                if content_type == "html" and len(content_str) > 500:
-                    try:
-                        from bs4 import BeautifulSoup
-                        soup = BeautifulSoup(content_str, "html.parser")
-                        text = soup.get_text(separator="\n", strip=True)
-                        if len(text) > 200:
-                            clean_content = text
-                    except Exception:
-                        pass
-
-                content_structure = {
-                    "source": subject,
-                    "content": clean_content,
-                    "content_type": content_type,
-                    "date": email.get("date", datetime.now(timezone.utc)).isoformat()
-                    if isinstance(email.get("date"), datetime)
-                    else str(email.get("date", "")),
-                }
-
-                if crawled_items:
-                    content_structure["articles"] = [
-                        {"title": ci.get("title", ""), "url": ci.get("url", ""),
-                         "content": ci.get("content", "")}
-                        for ci in crawled_items if not ci.get("is_ad")
-                    ]
-
-                content_hash = _generate_content_hash(subject, clean_content)
-
-                if firestore_db.content_hash_exists(content_hash):
-                    logger.info("Duplicate content hash, skipping: %s", subject)
-                    continue
-
-                firestore_db.store_processed_content(
-                    email_message_id=message_id,
-                    source=subject,
-                    content_type=content_type,
-                    processed_content_json=json.dumps(content_structure),
-                    content_hash=content_hash,
-                )
-
-                processed_count += 1
-                logger.info("Successfully processed: %s", subject)
-
+                if _process_email(email, parser, crawler):
+                    processed_count += 1
             except Exception:
                 logger.exception("Error processing email: %s",
                                  email.get("subject", "unknown"))
@@ -198,6 +108,102 @@ def fetch_and_process(req: https_fn.Request) -> https_fn.Response:
     except Exception:
         logger.exception("Unhandled error in fetch_and_process")
         return https_fn.Response("Internal error", status=500)
+
+
+def _process_email(email: dict, parser: EmailParser, crawler: WebCrawler) -> bool:
+    """Parse, dedup, crawl and store one fetched email.
+
+    Returns True when the email produced a new processed_content doc.
+    """
+    message_id = email.get("message_id", "")
+    subject = email.get("subject", "No Subject")
+
+    # 1. Skip already-processed emails
+    if message_id and firestore_db.is_email_processed(message_id):
+        logger.info("Already processed, skipping: %s", message_id)
+        return False
+
+    # 2. Parse the email
+    parsed = parser.parse(email)
+    if not parsed:
+        logger.warning("Parser returned nothing for: %s", subject)
+        return False
+
+    content = parsed.get("content", "")
+    content_type = parsed.get("content_type", "text")
+    links = parsed.get("links", [])
+
+    if not content:
+        logger.warning("No content after parsing: %s", subject)
+        return False
+
+    # 3. Store the processed email record
+    firestore_db.store_processed_email(
+        message_id=message_id,
+        subject=subject,
+        sender=email.get("sender", ""),
+        date_received=email.get("date", datetime.now(timezone.utc)),
+    )
+
+    content_str = content if isinstance(content, str) else json.dumps(content)
+    clean_content = content_str
+    if content_type == "html" and len(content_str) > 500:
+        try:
+            soup = BeautifulSoup(content_str, "html.parser")
+            text = soup.get_text(separator="\n", strip=True)
+            if len(text) > 200:
+                clean_content = text
+        except Exception:
+            pass
+
+    # 4. Skip duplicate content before crawling: the hash depends only on
+    # the subject and body, so a duplicate needs no link fetches or writes.
+    content_hash = _generate_content_hash(subject, clean_content)
+    if firestore_db.content_hash_exists(content_hash):
+        logger.info("Duplicate content hash, skipping: %s", subject)
+        return False
+
+    # 5. Store email content and its extracted links
+    content_doc_id = firestore_db.store_email_content(
+        email_message_id=message_id,
+        content_type=content_type,
+        content=content_str,
+    )
+    firestore_db.store_links(content_doc_id, links)
+
+    # 6. Crawl links
+    crawled_items = []
+    if links:
+        crawled_items = crawler.crawl(links)
+        logger.info("Crawled %d links for: %s", len(crawled_items), subject)
+
+    # 7. Build and store the processed content structure (matches old format)
+    content_structure = {
+        "source": subject,
+        "content": clean_content,
+        "content_type": content_type,
+        "date": email.get("date", datetime.now(timezone.utc)).isoformat()
+        if isinstance(email.get("date"), datetime)
+        else str(email.get("date", "")),
+    }
+
+    if crawled_items:
+        content_structure["articles"] = [
+            {"title": ci.get("title", ""), "url": ci.get("url", ""),
+             "content": ci.get("content", "")}
+            for ci in crawled_items if not ci.get("is_ad")
+        ]
+
+    firestore_db.store_processed_content(
+        email_message_id=message_id,
+        source=subject,
+        content_type=content_type,
+        processed_content_json=json.dumps(content_structure),
+        content_hash=content_hash,
+    )
+
+    logger.info("Successfully processed: %s", subject)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -262,16 +268,23 @@ def _do_generate_and_send(config: dict) -> dict:
     batches = _split_into_batches(deduplicated, max_tokens_per_batch)
     logger.info("Split content into %d batches", len(batches))
 
-    batch_summaries = []
-    all_source_urls = set()
-    for i, batch in enumerate(batches):
+    def summarize_batch(index: int, batch: list[dict]):
         logger.info("Generating summary for batch %d/%d (%d items)",
-                     i + 1, len(batches), len(batch))
-        result = generator.generate_summary(
+                    index + 1, len(batches), len(batch))
+        return generator.generate_summary(
             batch,
             format_preferences=format_preferences,
             recent_headlines=recent_headlines,
         )
+
+    # Batches are independent Claude calls, so run them concurrently to keep
+    # the run well inside the function timeout. map() keeps batch order.
+    with ThreadPoolExecutor(max_workers=min(len(batches), MAX_PARALLEL_BATCHES)) as pool:
+        results = list(pool.map(summarize_batch, range(len(batches)), batches))
+
+    batch_summaries = []
+    all_source_urls = set()
+    for result in results:
         summary_text = result.get("summary", "") if isinstance(result, dict) else str(result)
         if isinstance(result, dict):
             all_source_urls.update(result.get("source_urls", []))
