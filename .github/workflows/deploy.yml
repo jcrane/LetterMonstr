@@ -46,7 +46,7 @@ jobs:
           node-version: "24"
 
       - name: Install Firebase CLI
-        run: npm install -g firebase-tools
+        run: npm install -g firebase-tools@16.0.1
 
       - name: Create functions venv for deploy-time SDK discovery
         working-directory: functions
